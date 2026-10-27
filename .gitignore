@@ -2,6 +2,7 @@ venv/
 .venv/
 __pycache__/
 data/repos/
+data/processed/
 *.pyc
 .env
 .pytest_cache/
