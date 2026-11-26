@@ -1,117 +1,382 @@
-"""Rule-based scoring + ML model wrapper.
+"""Rule-based scoring engine — Phase 2 design.
 
-The rule-based scorer works from day one and also produces the human-readable
-reasons. Once a model is trained, it replaces the number but keeps the reasons.
+Score uses EXACTLY five metrics (file length, comment ratio, duplicate ratio,
+style violations per 100 lines, docstring coverage).  Everything else is in
+reviewer_facts and MUST NOT change the numeric score.
+
+Grade thresholds (chosen by us — see docs/RESULTS.md for rationale):
+    A : 85 – 100
+    B : 70 – 84.9
+    C : 50 – 69.9
+    D :  0 – 49.9
+
+There is no F grade.  Files that cannot be parsed are returned as "unscored"
+with a plain-English reason rather than receiving score 0.
+
+Only deviations in the bad direction lose points.  A high comment ratio or
+100 % docstring coverage never costs anything.
 """
 from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Literal
 
 import joblib
 
-from .features import FEATURE_NAMES, add_repo_context, extract_file_features, should_analyze
+from .features import (
+    FEATURE_NAMES,
+    REVIEWER_FACTS,
+    SCORED_METRICS,
+    add_repo_context,
+    extract_file_features,
+    should_analyze,
+)
 
+# ---------------------------------------------------------------------------
+# Grade configuration — single source of truth
+# ---------------------------------------------------------------------------
+GRADE_THRESHOLDS: list[tuple[float, str]] = [
+    (85.0, "A"),
+    (70.0, "B"),
+    (50.0, "C"),
+    (0.0,  "D"),
+]
+
+
+def grade(score_percent: float) -> str:
+    """Return letter grade (A/B/C/D) for a 0-100 score_percent."""
+    for cutoff, letter in GRADE_THRESHOLDS:
+        if score_percent >= cutoff:
+            return letter
+    return "D"
+
+
+# ---------------------------------------------------------------------------
+# Penalty helpers — only the five scored metrics
+# ---------------------------------------------------------------------------
+
+def _loc_penalty(f: dict) -> tuple[float, str | None]:
+    """Penalty for file length.  Only fires when too long — never when short."""
+    loc = f["loc"]
+    loc_vs_median = f.get("loc_vs_repo_median", 1.0)
+    if loc > 500:
+        pen = min(25.0, (loc - 500) / 40.0)
+        return round(pen, 1), (
+            f"File is {int(loc)} lines long; consider splitting it into smaller modules."
+        )
+    if loc > 200 and loc_vs_median > 4.0:
+        return 8.0, (
+            f"File is {loc_vs_median:.1f}× longer than the median file in this repo "
+            f"({int(loc)} vs median)."
+        )
+    return 0.0, None
+
+
+def _comment_ratio_penalty(f: dict) -> tuple[float, str | None]:
+    """Penalty only when comment ratio is too low (never too high)."""
+    sloc = f.get("sloc", 0.0)
+    ratio = f["comment_ratio"]
+    if sloc < 30:
+        # Very small files — no penalty
+        return 0.0, None
+    if ratio < 0.02:
+        return 20.0, (
+            f"Only {ratio * 100:.1f}% of lines are comments — almost none. "
+            "Aim for at least 5% for readability."
+        )
+    if ratio < 0.05:
+        return 12.0, (
+            f"Only {ratio * 100:.1f}% of lines are comments "
+            "(healthy range is 5–25%)."
+        )
+    return 0.0, None
+
+
+def _duplicate_ratio_penalty(f: dict) -> tuple[float, str | None]:
+    """Penalty only when too much code is duplicated."""
+    dup = f["duplicate_ratio"]
+    if dup > 0.25:
+        return min(25.0, round(dup * 60, 1)), (
+            f"{dup * 100:.0f}% of code is duplicated — extract shared logic."
+        )
+    if dup > 0.10:
+        return min(15.0, round(dup * 50, 1)), (
+            f"{dup * 100:.0f}% of code is duplicated."
+        )
+    return 0.0, None
+
+
+def _style_penalty(f: dict) -> tuple[float, str | None]:
+    """Penalty only when PEP8 violations exceed threshold."""
+    sph = f["style_per_100"]
+    if sph > 20:
+        return min(25.0, round(sph * 0.8, 1)), (
+            f"{sph:.1f} PEP8 violations per 100 lines — formatting needs significant work."
+        )
+    if sph > 5:
+        return min(20.0, round(sph, 1)), (
+            f"{sph:.1f} PEP8 formatting violations per 100 lines."
+        )
+    return 0.0, None
+
+
+def _docstring_penalty(f: dict) -> tuple[float, str | None]:
+    """Penalty only when docstring coverage is below 50 % (never penalise high coverage)."""
+    cov = f["docstring_coverage"]
+    if cov < 0.5:
+        pen = round(10.0 * (1.0 - cov), 1)
+        return pen, (
+            f"Only {cov * 100:.0f}% of functions/classes have docstrings "
+            "(aim for 50%+)."
+        )
+    return 0.0, None
+
+
+# Ordered list of (metric_name, penalty_fn) — determines sub-score keys in response
+_PENALTY_FNS: list[tuple[str, callable]] = [
+    ("file_length",       _loc_penalty),
+    ("comment_ratio",     _comment_ratio_penalty),
+    ("duplicate_ratio",   _duplicate_ratio_penalty),
+    ("style_violations",  _style_penalty),
+    ("docstring_coverage", _docstring_penalty),
+]
+
+
+# ---------------------------------------------------------------------------
+# Core scoring function (stateless, no ML)
+# ---------------------------------------------------------------------------
+
+def score_features(f: dict) -> dict:
+    """Score a single file's feature dict.
+
+    Returns a result dict with:
+        score_percent   : float, 0–100
+        grade           : str, A/B/C/D
+        sub_scores      : dict of {metric: {"penalty": float, "reason": str|None}}
+        reasons         : list[str]  plain-English issues
+        reviewer_facts  : dict
+    """
+    score = 100.0
+    sub_scores: dict[str, dict] = {}
+    reasons: list[str] = []
+
+    for metric_key, fn in _PENALTY_FNS:
+        pen, reason = fn(f)
+        pen = round(pen, 1)
+        score -= pen
+        sub_scores[metric_key] = {"penalty": pen, "reason": reason}
+        if reason:
+            reasons.append(reason)
+
+    score_pct = round(max(0.0, score), 1)
+    return {
+        "score_percent": score_pct,
+        "grade": grade(score_pct),
+        "sub_scores": sub_scores,
+        "reasons": reasons,
+        "reviewer_facts": {k: round(float(f.get(k, 0.0)), 4) for k in REVIEWER_FACTS},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Norms model path
+# ---------------------------------------------------------------------------
+NORMS_PATH = Path(__file__).resolve().parent.parent / "models" / "norms.joblib"
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "quality_model.joblib"
 
 
-def grade(score: float) -> str:
-    return "A" if score >= 85 else "B" if score >= 70 else "C" if score >= 55 else "D" if score >= 40 else "F"
-
-
-def rule_based_score(f: dict) -> tuple[float, list[dict]]:
-    score, issues = 100.0, []
-
-    def hit(metric: str, penalty: float, severity: str, msg: str):
-        nonlocal score
-        penalty = round(penalty, 1)
-        if penalty > 0:
-            score -= penalty
-            issues.append({"metric": metric, "severity": severity, "penalty": penalty, "message": msg})
-
-    if f["parse_error"]:
-        hit("parse_error", 50, "high", "File has a syntax error and could not be parsed.")
-        return max(score, 0.0), issues
-    if f["loc"] > 500:
-        hit("loc", min(20, (f["loc"] - 500) / 50), "medium", f"File is {int(f['loc'])} lines long; consider splitting it.")
-    if f["loc"] > 200 and f["loc_vs_repo_median"] > 4:
-        hit("loc_vs_repo_median", 8, "medium", f"File is {f['loc_vs_repo_median']:.1f}x longer than the median file in this project.")
-    if f["sloc"] > 30 and f["comment_ratio"] < 0.05:
-        hit("comment_ratio", 20 if f["comment_ratio"] < 0.02 else 12, "medium",
-            f"Only {f['comment_ratio']*100:.1f}% of lines are comments (healthy range is roughly 5-25%).")
-    if f["docstring_coverage"] < 0.5:
-        hit("docstring_coverage", 10 * (1 - f["docstring_coverage"]), "low",
-            f"Only {f['docstring_coverage']*100:.0f}% of functions/classes have docstrings.")
-    if f["style_per_100"] > 5:
-        hit("style_per_100", min(20, f["style_per_100"]), "medium",
-            f"{f['style_per_100']:.1f} formatting violations per 100 lines (PEP8).")
-    if f["max_func_len"] > 60:
-        hit("max_func_len", min(15, (f["max_func_len"] - 60) / 10), "medium",
-            f"Longest function is {int(f['max_func_len'])} lines; break it into smaller functions.")
-    if f["max_complexity"] > 10:
-        hit("max_complexity", min(15, f["max_complexity"] - 10), "high",
-            f"Highest cyclomatic complexity is {int(f['max_complexity'])} (above 10 is hard to test).")
-    if f["max_nesting"] > 4:
-        hit("max_nesting", min(10, 5 * (f["max_nesting"] - 4)), "medium",
-            f"Code is nested {int(f['max_nesting'])} levels deep.")
-    if f["duplicate_ratio"] > 0.1:
-        hit("duplicate_ratio", min(15, f["duplicate_ratio"] * 50), "medium",
-            f"{f['duplicate_ratio']*100:.0f}% of the code is duplicated.")
-    if f["naming_violation_ratio"] > 0.2:
-        hit("naming_violation_ratio", 8, "low", "Many function/class names do not follow Python naming conventions.")
-    if f["unused_imports"] > 0:
-        hit("unused_imports", min(5, f["unused_imports"]), "low", f"{int(f['unused_imports'])} unused import(s).")
-    if f["bare_excepts"] > 0:
-        hit("bare_excepts", min(6, 3 * f["bare_excepts"]), "medium", "Bare `except:` hides errors; catch specific exceptions.")
-    return max(score, 0.0), issues
-
+# ---------------------------------------------------------------------------
+# QualityScorer — repo and file scoring with optional norms
+# ---------------------------------------------------------------------------
 
 class QualityScorer:
-    def __init__(self, model_path: Path = MODEL_PATH):
-        self.bundle = joblib.load(model_path) if Path(model_path).exists() else None
+    """Score a repo or PR given a list of {path, content} dicts."""
+
+    def __init__(
+        self,
+        model_path: Path = MODEL_PATH,
+        norms_path: Path = NORMS_PATH,
+    ):
+        # Supervised quality model (Phase 2 labelling — optional)
+        self._bundle = joblib.load(model_path) if Path(model_path).exists() else None
+        # Norms model (Phase 2C — optional)
+        self._norms = joblib.load(norms_path) if Path(norms_path).exists() else None
 
     @property
     def model_used(self) -> str:
-        return self.bundle["name"] if self.bundle else "rule_based"
+        parts = []
+        if self._norms:
+            parts.append("rule_based+norms")
+        else:
+            parts.append("rule_based")
+        if self._bundle:
+            parts.append(f"({self._bundle['name']})")
+        return "+".join(parts) if len(parts) > 1 else parts[0]
 
-    def _model_score(self, f: dict) -> float:
-        x = [[f[k] for k in self.bundle["features"]]]
-        pred = float(self.bundle["model"].predict(x)[0])          # 1-5 scale
-        return max(0.0, min(100.0, (pred - 1) / 4 * 100))
+    # ------------------------------------------------------------------
+    def _apply_norms(self, feats: dict, result: dict) -> dict:
+        """Inject norm percentiles into reviewer_facts (does not change score)."""
+        if not self._norms:
+            return result
+        try:
+            ptype = feats.get("project_type", "general") or "general"
+            norms_bundle = self._norms
+            # Build feature vector for norms model
+            ctx = {
+                "project_type_enc": norms_bundle["type_enc"].get(ptype, norms_bundle["type_enc"].get("general", 0)),
+                "n_repo_files": feats.get("n_repo_files", 1.0),
+                "is_test_file": feats.get("is_test_file", 0.0),
+                "is_init_file": feats.get("is_init_file", 0.0),
+                "is_script": feats.get("is_script", 0.0),
+                "folder_depth": feats.get("folder_depth", 0.0),
+                "repo_total_loc_log": feats.get("repo_total_loc_log", 0.0),
+            }
+            x = [[ctx[k] for k in norms_bundle["norm_features"]]]
+            norm_facts: dict[str, dict] = {}
+            for target in ("loc", "comment_ratio"):
+                mdl = norms_bundle["models"][target]
+                p10, p50, p90 = [round(float(mdl[q].predict(x)[0]), 3) for q in ("p10", "p50", "p90")]
+                norm_facts[f"{target}_norm"] = {"p10": p10, "p50": p50, "p90": p90}
+            result["reviewer_facts"]["norms"] = norm_facts
+        except Exception:
+            pass
+        return result
 
-    def score_file(self, f: dict) -> dict:
-        rule_score, issues = rule_based_score(f)
-        score = self._model_score(f) if self.bundle else rule_score
-        return {"score": round(score, 1), "rule_score": round(rule_score, 1),
-                "grade": grade(score), "issues": issues}
+    # ------------------------------------------------------------------
+    def score_file_features(self, feats: dict) -> dict:
+        """Score a pre-computed feature dict (parse errors become unscored)."""
+        if feats.get("parse_error", 0.0) or feats.get("syntax_errors", 0.0):
+            return {
+                "scored": False,
+                "unscored_reason": "File has a syntax error and could not be parsed.",
+                "reviewer_facts": {k: round(float(feats.get(k, 0.0)), 4) for k in REVIEWER_FACTS},
+            }
+        result = score_features(feats)
+        result["scored"] = True
+        return self._apply_norms(feats, result)
 
-    def score_repo(self, files: list[dict]) -> dict:
-        """files: [{'path': str, 'content': str}]"""
-        rows, paths = [], []
+    # ------------------------------------------------------------------
+    def _prepare_files(
+        self,
+        files: list[dict],
+    ) -> tuple[list[dict], list[dict], list[dict]]:
+        """Extract features and repo context.  Returns (rows, paths_meta, unscored)."""
+        rows: list[dict] = []
+        paths_meta: list[dict] = []
+        unscored: list[dict] = []
+
         for fl in files:
-            if should_analyze(fl["path"], fl["content"]):
-                rows.append(extract_file_features(fl["content"]))
-                paths.append(fl["path"])
+            path = fl["path"]
+            content = fl.get("content", "") or ""
+            if not should_analyze(path, content):
+                # Determine why we skipped
+                from .features import is_generated_file, EXCLUDED_DIRS, MAX_FILE_BYTES
+                from pathlib import PurePosixPath
+                p = PurePosixPath(path.replace("\\", "/"))
+                if p.suffix != ".py":
+                    reason = "not_python"
+                elif any(part in EXCLUDED_DIRS for part in p.parts):
+                    reason = "excluded_directory"
+                elif is_generated_file(path, content):
+                    reason = "generated_file"
+                elif len(content.encode("utf-8", "ignore")) > MAX_FILE_BYTES:
+                    reason = "file_too_large"
+                elif not content.strip():
+                    reason = "empty_file"
+                else:
+                    reason = "skipped"
+                unscored.append({"path": path, "skipped": True, "reason": reason})
+                continue
+            feats = extract_file_features(content, rel_path=path)
+            if feats.get("parse_error", 0.0):
+                unscored.append({
+                    "path": path,
+                    "skipped": False,
+                    "unscored": True,
+                    "reason": "syntax_error",
+                })
+                continue
+            rows.append(feats)
+            paths_meta.append({"path": path})
+
         add_repo_context(rows)
-        results = []
-        for path, feats in zip(paths, rows):
-            r = self.score_file(feats)
-            r.update(path=path, loc=int(feats["loc"]), metrics={k: round(float(feats[k]), 3) for k in FEATURE_NAMES})
+        return rows, paths_meta, unscored
+
+    # ------------------------------------------------------------------
+    def score_repo(self, files: list[dict]) -> dict:
+        """Score a repository.
+
+        Args:
+            files: list of {"path": str, "content": str}
+
+        Returns:
+            {
+              "repo_score_percent": float | None,
+              "grade": str | None,
+              "model_used": str,
+              "files_analyzed": int,
+              "files": [per-file results sorted worst-first],
+              "files_unscored": [parse errors and skips],
+              "summary": {...},
+            }
+        """
+        rows, paths_meta, unscored = self._prepare_files(files)
+
+        results: list[dict] = []
+        for pm, feats in zip(paths_meta, rows):
+            r = self.score_file_features(feats)
+            r["path"] = pm["path"]
+            r["loc"] = int(feats["loc"])
+            r["sloc"] = int(feats["sloc"])
+            r["five_metrics"] = {
+                k: round(float(feats.get(k, 0.0)), 4)
+                for k in ("loc", "comment_ratio", "duplicate_ratio", "style_per_100", "docstring_coverage")
+            }
             results.append(r)
+
         if not results:
-            return {"repo_score": None, "grade": None, "model_used": self.model_used,
-                    "files_analyzed": 0, "files": [], "summary": {}}
-        weights = [math.sqrt(max(r["metrics"]["sloc"], 1)) for r in results]
-        repo_score = sum(r["score"] * w for r, w in zip(results, weights)) / sum(weights)
-        worst = sorted(results, key=lambda r: r["score"])[:5]
+            return {
+                "repo_score_percent": None,
+                "grade": None,
+                "model_used": self.model_used,
+                "files_analyzed": 0,
+                "files": [],
+                "files_unscored": unscored,
+                "summary": {},
+            }
+
+        # Size-weighted mean (weight = sqrt(SLOC) so larger files matter more)
+        scored = [r for r in results if r.get("scored", True)]
+        if scored:
+            weights = [math.sqrt(max(r["sloc"], 1)) for r in scored]
+            repo_score = sum(r["score_percent"] * w for r, w in zip(scored, weights)) / sum(weights)
+        else:
+            repo_score = 0.0
+
         return {
-            "repo_score": round(repo_score, 1), "grade": grade(repo_score),
-            "model_used": self.model_used, "files_analyzed": len(results),
+            "repo_score_percent": round(repo_score, 1),
+            "grade": grade(repo_score),
+            "model_used": self.model_used,
+            "files_analyzed": len(results),
+            "files": sorted(results, key=lambda r: r.get("score_percent", 101)),
+            "files_unscored": unscored,
             "summary": {
                 "total_loc": sum(r["loc"] for r in results),
-                "avg_comment_ratio": round(sum(r["metrics"]["comment_ratio"] for r in results) / len(results), 3),
-                "avg_style_per_100": round(sum(r["metrics"]["style_per_100"] for r in results) / len(results), 2),
-                "files_needing_attention": [{"path": r["path"], "score": r["score"]} for r in worst if r["score"] < 70],
+                "avg_comment_ratio": round(
+                    sum(r["five_metrics"]["comment_ratio"] for r in results) / len(results), 3
+                ),
+                "avg_style_per_100": round(
+                    sum(r["five_metrics"]["style_per_100"] for r in results) / len(results), 2
+                ),
+                "files_needing_attention": [
+                    {"path": r["path"], "score_percent": r.get("score_percent")}
+                    for r in sorted(results, key=lambda r: r.get("score_percent", 101))[:5]
+                    if r.get("score_percent", 101) < 70
+                ],
             },
-            "files": sorted(results, key=lambda r: r["score"]),
         }
+
+
+
+

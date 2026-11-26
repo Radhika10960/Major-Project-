@@ -21,7 +21,7 @@ def test_features_good_vs_bad():
 
 
 def test_syntax_error_flagged():
-    assert extract_file_features("def (:")["parse_error"] == 1.0
+    assert extract_file_features("def (:")[  "parse_error"] == 1.0
 
 
 def test_skip_rules():
@@ -36,8 +36,12 @@ def test_api():
     assert r.status_code == 200
     data = r.json()
     assert data["files_analyzed"] == 2
-    assert data["files"][0]["path"] == "bad.py"          # worst first
-    assert data["files"][0]["score"] < data["files"][1]["score"]
+    # Files sorted worst-first; bad.py should be first (lowest score_percent)
+    assert data["files"][0]["path"] == "bad.py"
+    assert data["files"][0]["score_percent"] < data["files"][1]["score_percent"]
+    # No F grade anywhere
+    assert "F" not in str(data)
+    assert data["grade"] in {"A", "B", "C", "D"}
 
 
 def test_health():
