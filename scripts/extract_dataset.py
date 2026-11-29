@@ -16,6 +16,7 @@ from app.features import (
     MAX_FILE_BYTES,
     add_repo_context,
     extract_file_features,
+    is_generated_file,
     should_analyze,
 )
 from app.project_type import detect_repo_project_type
@@ -38,6 +39,7 @@ def main():
         "valid_py_analyzed": 0,
         "skipped_excluded_dir": 0,
         "skipped_non_py": 0,
+        "skipped_generated": 0,
         "skipped_oversize": 0,
         "skipped_empty": 0,
         "skipped_read_error": 0,
@@ -58,6 +60,7 @@ def main():
         paths = []
         repo_skipped = {
             "excluded_dir": 0,
+            "generated": 0,
             "oversize": 0,
             "empty": 0,
             "read_error": 0,
@@ -103,6 +106,11 @@ def main():
             if not src.strip():
                 skipped_stats["skipped_empty"] += 1
                 repo_skipped["empty"] += 1
+                continue
+
+            if is_generated_file(rel, src):
+                skipped_stats["skipped_generated"] += 1
+                repo_skipped["generated"] += 1
                 continue
 
             # File is valid
