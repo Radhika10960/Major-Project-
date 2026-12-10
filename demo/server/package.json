@@ -1,0 +1,17 @@
+{
+  "name": "code-quality-demo-server",
+  "version": "1.0.0",
+  "description": "Thin Node.js Express backend proxying GitHub data to Python code-quality service",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.0",
+    "pdfkit": "^0.21.0"
+  }
+}
