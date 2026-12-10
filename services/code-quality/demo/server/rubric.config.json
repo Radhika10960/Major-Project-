@@ -1,0 +1,17 @@
+{
+  "_note": "Weights and thresholds are CHOSEN BY US (not learned from data). The rubric checks that good practices are visible, not that the code is correct.",
+  "categories": {
+    "documentation": { "label": "Documentation", "weight": 25 },
+    "testing": { "label": "Testing", "weight": 20 },
+    "ci": { "label": "Continuous Integration", "weight": 15 },
+    "repository_health": { "label": "Repository Health", "weight": 25 },
+    "security": { "label": "Security", "weight": 15 }
+  },
+  "thresholds": {
+    "test_to_source_ratio_min": 0.15,
+    "large_binary_bytes": 5242880,
+    "pushed_within_months": 12,
+    "secret_scan_max_files": 25,
+    "secret_scan_max_bytes": 100000
+  }
+}

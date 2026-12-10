@@ -135,3 +135,17 @@ Conducted on 100 clean reference files (`score_percent` >= 90.0) by injecting co
 18. **100.0% (A)** | `psy0rz__zfs_autobackup`: `zfs_autobackup/ZfsNode.py` (404 LOC)
 19. **100.0% (A)** | `domaemon__bloodhound-qa`: `trac/trac/db/api.py` (402 LOC)
 20. **100.0% (A)** | `SeraphimSerapis__tool-eval-bench`: `tests/test_lexical_grader_sweep.py` (402 LOC)
+
+---
+
+## 5. Phase 4b Corrections & Re-Verification (`Radhika10960/deep_learning_project-`)
+
+- **Style penalty**: Made continuous and monotonically non-decreasing (`0.0` for `<= 5.0` violations/100 LOC, `min(25.0, round(style_per_100, 1))` above `5.0`).
+- **Structure warnings**: Added informational `structure_warnings` (`max_complexity > 15`, `max_func_len > 80`, `max_nesting > 4`) without changing `score_percent`.
+- **Project type & fallback**: `detected_project_type: "data_ml"`, `project_type: "general"`, `project_type_fallback: true` (`< 15` reference repos).
+- **Re-verification results**:
+  - Repo: **77.1% (B)** (was 78.8% B)
+  - `frontend/app.py`: **65.0% (C)** (was 68.8% C; `style_violations` penalty 21.2 -> 25.0; 3 structure warnings)
+  - `training/train.py`: **67.1% (C)** (was 71.7% B; `style_violations` penalty 18.3 -> 22.9; 0 structure warnings)
+  - `backend/main.py`: **84.9% (B)** (unchanged; `style_violations` penalty 5.1; 0 structure warnings)
+  - `backend/detector.py`: **86.8% (A)** (unchanged; `style_violations` penalty 5.7; 3 structure warnings)
