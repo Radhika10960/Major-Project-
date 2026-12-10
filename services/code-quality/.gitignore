@@ -5,6 +5,10 @@ data/repos/
 data/processed/
 *.pyc
 .env
+demo/server/.env
+node_modules/
+demo/client/dist/
+demo/*.json
+demo/*.pdf
 .pytest_cache/
-demo/
 

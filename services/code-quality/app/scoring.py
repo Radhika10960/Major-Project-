@@ -108,17 +108,23 @@ def _duplicate_ratio_penalty(f: dict) -> tuple[float, str | None]:
 
 
 def _style_penalty(f: dict) -> tuple[float, str | None]:
-    """Penalty only when PEP8 violations exceed threshold."""
+    """Penalty only when PEP8 violations exceed 5 per 100 lines.
+
+    Continuous and monotonically non-decreasing:
+      - <= 5.0 violations/100 LOC -> 0.0
+      - > 5.0  violations/100 LOC -> min(25.0, round(sph, 1))
+    """
     sph = f["style_per_100"]
-    if sph > 20:
-        return min(25.0, round(sph * 0.8, 1)), (
+    if sph <= 5.0:
+        return 0.0, None
+    pen = min(25.0, round(sph, 1))
+    if sph > 20.0:
+        return pen, (
             f"{sph:.1f} PEP8 violations per 100 lines — formatting needs significant work."
         )
-    if sph > 5:
-        return min(20.0, round(sph, 1)), (
-            f"{sph:.1f} PEP8 formatting violations per 100 lines."
-        )
-    return 0.0, None
+    return pen, (
+        f"{sph:.1f} PEP8 formatting violations per 100 lines."
+    )
 
 
 def _docstring_penalty(f: dict) -> tuple[float, str | None]:
@@ -147,15 +153,45 @@ _PENALTY_FNS: list[tuple[str, callable]] = [
 # Core scoring function (stateless, no ML)
 # ---------------------------------------------------------------------------
 
+# Informational structure warning thresholds (do NOT affect score_percent)
+STRUCTURE_WARNING_THRESHOLDS = {
+    "max_complexity": 15,
+    "max_func_len": 80,
+    "max_nesting": 4,
+}
+
+
+def compute_structure_warnings(f: dict) -> list[str]:
+    """Return informational structure warnings. Must NOT change score_percent."""
+    warnings: list[str] = []
+    max_cc = f.get("max_complexity", 0.0)
+    max_flen = f.get("max_func_len", 0.0)
+    max_nest = f.get("max_nesting", 0.0)
+    if max_cc > STRUCTURE_WARNING_THRESHOLDS["max_complexity"]:
+        warnings.append(
+            f"High cyclomatic complexity: max {int(max_cc)} (threshold > {STRUCTURE_WARNING_THRESHOLDS['max_complexity']})."
+        )
+    if max_flen > STRUCTURE_WARNING_THRESHOLDS["max_func_len"]:
+        warnings.append(
+            f"Long function: max {int(max_flen)} lines (threshold > {STRUCTURE_WARNING_THRESHOLDS['max_func_len']})."
+        )
+    if max_nest > STRUCTURE_WARNING_THRESHOLDS["max_nesting"]:
+        warnings.append(
+            f"Deep nesting: max {int(max_nest)} levels (threshold > {STRUCTURE_WARNING_THRESHOLDS['max_nesting']})."
+        )
+    return warnings
+
+
 def score_features(f: dict) -> dict:
     """Score a single file's feature dict.
 
     Returns a result dict with:
-        score_percent   : float, 0–100
-        grade           : str, A/B/C/D
-        sub_scores      : dict of {metric: {"penalty": float, "reason": str|None}}
-        reasons         : list[str]  plain-English issues
-        reviewer_facts  : dict
+        score_percent      : float, 0–100
+        grade              : str, A/B/C/D
+        sub_scores         : dict of {metric: {"penalty": float, "reason": str|None}}
+        reasons            : list[str]  plain-English issues
+        reviewer_facts     : dict
+        structure_warnings : list[str]  informational only (does not affect score)
     """
     score = 100.0
     sub_scores: dict[str, dict] = {}
@@ -176,6 +212,7 @@ def score_features(f: dict) -> dict:
         "sub_scores": sub_scores,
         "reasons": reasons,
         "reviewer_facts": {k: round(float(f.get(k, 0.0)), 4) for k in REVIEWER_FACTS},
+        "structure_warnings": compute_structure_warnings(f),
     }
 
 
@@ -271,11 +308,11 @@ class QualityScorer:
             content = fl.get("content", "") or ""
             if not should_analyze(path, content):
                 # Determine why we skipped
-                from .features import is_generated_file, EXCLUDED_DIRS, MAX_FILE_BYTES
+                from .features import is_generated_file, EXCLUDED_DIRS, MAX_FILE_BYTES, SUPPORTED_CODE_EXTENSIONS
                 from pathlib import PurePosixPath
                 p = PurePosixPath(path.replace("\\", "/"))
-                if p.suffix != ".py":
-                    reason = "not_python"
+                if p.suffix.lower() not in SUPPORTED_CODE_EXTENSIONS:
+                    reason = "not_code"
                 elif any(part in EXCLUDED_DIRS for part in p.parts):
                     reason = "excluded_directory"
                 elif is_generated_file(path, content):
@@ -303,8 +340,40 @@ class QualityScorer:
         add_repo_context(rows)
         return rows, paths_meta, unscored
 
+    def _resolve_project_type(self, files: list[dict], detected_type: str | None = None) -> dict:
+        """Resolve detected project type and whether it fell back to 'general'."""
+        from .project_type import detect_project_type_from_files, MIN_REPOS_FOR_TYPE
+
+        if detected_type is None:
+            det = detect_project_type_from_files(files)
+            detected_type = det.get("project_type", "general") or "general"
+
+        qualifying = set(self._norms.get("qualifying_types", [])) if self._norms else {"web"}
+        if detected_type == "general":
+            return {
+                "project_type": "general",
+                "detected_project_type": "general",
+                "project_type_fallback": False,
+                "project_type_fallback_reason": None,
+            }
+        if detected_type not in qualifying:
+            return {
+                "project_type": "general",
+                "detected_project_type": detected_type,
+                "project_type_fallback": True,
+                "project_type_fallback_reason": (
+                    f"'{detected_type}' has fewer than {MIN_REPOS_FOR_TYPE} reference repos; fell back to 'general'."
+                ),
+            }
+        return {
+            "project_type": detected_type,
+            "detected_project_type": detected_type,
+            "project_type_fallback": False,
+            "project_type_fallback_reason": None,
+        }
+
     # ------------------------------------------------------------------
-    def score_repo(self, files: list[dict]) -> dict:
+    def score_repo(self, files: list[dict], detected_project_type: str | None = None) -> dict:
         """Score a repository.
 
         Args:
@@ -315,18 +384,27 @@ class QualityScorer:
               "repo_score_percent": float | None,
               "grade": str | None,
               "model_used": str,
+              "project_type": str,
+              "detected_project_type": str,
+              "project_type_fallback": bool,
+              "project_type_fallback_reason": str | None,
               "files_analyzed": int,
               "files": [per-file results sorted worst-first],
               "files_unscored": [parse errors and skips],
               "summary": {...},
             }
         """
+        ptype_info = self._resolve_project_type(files, detected_project_type)
+        effective_ptype = ptype_info["project_type"]
+
         rows, paths_meta, unscored = self._prepare_files(files)
 
         results: list[dict] = []
         for pm, feats in zip(paths_meta, rows):
+            feats["project_type"] = effective_ptype
             r = self.score_file_features(feats)
             r["path"] = pm["path"]
+            r["language"] = feats.get("language", "python")
             r["loc"] = int(feats["loc"])
             r["sloc"] = int(feats["sloc"])
             r["five_metrics"] = {
@@ -340,6 +418,7 @@ class QualityScorer:
                 "repo_score_percent": None,
                 "grade": None,
                 "model_used": self.model_used,
+                **ptype_info,
                 "files_analyzed": 0,
                 "files": [],
                 "files_unscored": unscored,
@@ -358,6 +437,7 @@ class QualityScorer:
             "repo_score_percent": round(repo_score, 1),
             "grade": grade(repo_score),
             "model_used": self.model_used,
+            **ptype_info,
             "files_analyzed": len(results),
             "files": sorted(results, key=lambda r: r.get("score_percent", 101)),
             "files_unscored": unscored,
