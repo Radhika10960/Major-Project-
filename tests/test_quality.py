@@ -40,8 +40,8 @@ def test_api():
     assert data["files"][0]["path"] == "bad.py"
     assert data["files"][0]["score_percent"] < data["files"][1]["score_percent"]
     # No F grade anywhere
-    assert "F" not in str(data)
     assert data["grade"] in {"A", "B", "C", "D"}
+    assert all(f["grade"] in {"A", "B", "C", "D"} for f in data["files"])
 
 
 def test_health():

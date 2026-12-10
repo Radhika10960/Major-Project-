@@ -171,7 +171,7 @@ class TestScoringDesign:
         assert "repo_score_percent" in data
         assert "grade" in data
         assert data["grade"] in {"A", "B", "C", "D"}
-        assert "F" not in str(data)
+        assert all(f["grade"] in {"A", "B", "C", "D"} for f in data["files"])
 
     def test_health(self):
         assert client.get("/health").json()["status"] == "ok"
@@ -311,3 +311,53 @@ class TestPREndpoint:
         if data["grade"] is not None:
             assert data["grade"] in {"A", "B", "C", "D"}
             assert data["grade"] != "F"
+
+
+class TestPhase4bCorrections:
+    def test_style_penalty_monotonic(self):
+        """Sweeping style_per_100 from 0 to 60 must be monotonically non-decreasing."""
+        from app.scoring import _style_penalty
+        prev_pen = 0.0
+        for sph in range(0, 61):
+            pen, _ = _style_penalty({"style_per_100": float(sph)})
+            assert pen >= prev_pen, f"Non-monotonic style penalty at {sph}: {pen} < {prev_pen}"
+            prev_pen = pen
+
+    def test_structure_warnings_do_not_change_score(self):
+        """Structure warnings fire on high complexity/func_len/nesting but never change score_percent."""
+        base_feats = extract_file_features(GOOD_PY, rel_path="app/module.py")
+        base_res = score_features(base_feats)
+        assert base_res["structure_warnings"] == []
+
+        mutated = dict(base_feats)
+        mutated["max_complexity"] = 34.0
+        mutated["max_func_len"] = 95.0
+        mutated["max_nesting"] = 6.0
+        mut_res = score_features(mutated)
+
+        assert mut_res["score_percent"] == base_res["score_percent"]
+        assert len(mut_res["structure_warnings"]) == 3
+
+    def test_analyzed_plus_skipped_equals_total_files(self):
+        """Number of analyzed + unscored/skipped files equals total input files."""
+        scorer = QualityScorer()
+        files = [
+            {"path": "app/good.py", "content": GOOD_PY},
+            {"path": "README.md", "content": "# Docs"},
+            {"path": "requirements.txt", "content": "fastapi\n"},
+            {"path": "app/bad_syntax.py", "content": SYNTAX_ERR_PY},
+        ]
+        res = scorer.score_repo(files)
+        assert res["files_analyzed"] + len(res["files_unscored"]) == len(files)
+
+    def test_project_type_and_fallback_in_repo_result(self):
+        """Repo result includes project_type and fallback info."""
+        scorer = QualityScorer()
+        res = scorer.score_repo([
+            {"path": "requirements.txt", "content": "torch\ntransformers\n"},
+            {"path": "train.py", "content": "import torch\n" + GOOD_PY},
+        ])
+        assert res["detected_project_type"] == "data_ml"
+        assert res["project_type"] == "general"
+        assert res["project_type_fallback"] is True
+        assert "15" in res["project_type_fallback_reason"]

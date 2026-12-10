@@ -206,7 +206,7 @@ def analyze_pr(req: PRAnalyzeRequest):
 
     # 3. Score head files via the shared scorer (one code path)
     head_files = [{"path": f["path"], "content": f["content"]} for f in to_score]
-    head_result = scorer.score_repo(head_files)
+    head_result = scorer.score_repo(head_files, detected_project_type=project_type)
 
     # Map path -> result
     head_by_path = {r["path"]: r for r in head_result["files"]}
@@ -271,6 +271,10 @@ def analyze_pr(req: PRAnalyzeRequest):
         "pr_score_percent": pr_score_pct,
         "grade": pr_grade,
         "model_used": scorer.model_used,
+        "project_type": head_result.get("project_type", "general"),
+        "detected_project_type": head_result.get("detected_project_type", project_type),
+        "project_type_fallback": head_result.get("project_type_fallback", False),
+        "project_type_fallback_reason": head_result.get("project_type_fallback_reason"),
         "files": sorted(file_results, key=lambda r: r.get("score_percent", 101)),
         "files_skipped": files_skipped,
         "pr_facts": pr_facts,
