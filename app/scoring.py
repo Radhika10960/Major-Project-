@@ -308,11 +308,11 @@ class QualityScorer:
             content = fl.get("content", "") or ""
             if not should_analyze(path, content):
                 # Determine why we skipped
-                from .features import is_generated_file, EXCLUDED_DIRS, MAX_FILE_BYTES
+                from .features import is_generated_file, EXCLUDED_DIRS, MAX_FILE_BYTES, SUPPORTED_CODE_EXTENSIONS
                 from pathlib import PurePosixPath
                 p = PurePosixPath(path.replace("\\", "/"))
-                if p.suffix != ".py":
-                    reason = "not_python"
+                if p.suffix.lower() not in SUPPORTED_CODE_EXTENSIONS:
+                    reason = "not_code"
                 elif any(part in EXCLUDED_DIRS for part in p.parts):
                     reason = "excluded_directory"
                 elif is_generated_file(path, content):
@@ -404,6 +404,7 @@ class QualityScorer:
             feats["project_type"] = effective_ptype
             r = self.score_file_features(feats)
             r["path"] = pm["path"]
+            r["language"] = feats.get("language", "python")
             r["loc"] = int(feats["loc"])
             r["sloc"] = int(feats["sloc"])
             r["five_metrics"] = {

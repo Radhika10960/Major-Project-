@@ -73,6 +73,47 @@ EXCLUDED_DIRS = {
     "venv", ".venv", "env", "node_modules", "migrations", "__pycache__",
     "site-packages", "build", "dist", ".git", ".tox", "vendor", "third_party",
 }
+
+SUPPORTED_CODE_EXTENSIONS: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".jsx": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".java": "java",
+    ".c": "c",
+    ".h": "c",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".cxx": "cpp",
+    ".hpp": "cpp",
+    ".cs": "csharp",
+    ".go": "go",
+    ".rs": "rust",
+    ".rb": "ruby",
+    ".php": "php",
+    ".swift": "swift",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".scala": "scala",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".sql": "sql",
+    ".html": "html",
+    ".htm": "html",
+    ".css": "css",
+    ".scss": "css",
+    ".r": "r",
+    ".dart": "dart",
+}
+
+
+def detect_file_language(path: str) -> str:
+    """Return language name for a file path, or 'unknown'."""
+    p = PurePosixPath(path.replace("\\", "/"))
+    return SUPPORTED_CODE_EXTENSIONS.get(p.suffix.lower(), "unknown")
 MAX_FILE_BYTES = 1_000_000
 _NEST_NODES = (ast.If, ast.For, ast.While, ast.Try, ast.With, ast.AsyncFor, ast.AsyncWith)
 _SNAKE = re.compile(r"^_*[a-z0-9_]+$")
@@ -114,7 +155,10 @@ def is_generated_file(path: str, content: str | None = None) -> bool:
 def should_analyze(path: str, content: str | None = None) -> bool:
     """Skip vendored/generated/minified files so they don't distort scores."""
     p = PurePosixPath(path.replace("\\", "/"))
-    if p.suffix != ".py" or any(part in EXCLUDED_DIRS for part in p.parts):
+    name_lower = p.name.lower()
+    if p.suffix.lower() not in SUPPORTED_CODE_EXTENSIONS or any(part in EXCLUDED_DIRS for part in p.parts):
+        return False
+    if name_lower.endswith(".min.js") or name_lower.endswith(".min.css"):
         return False
     if is_generated_file(path, content):
         return False
@@ -237,9 +281,106 @@ def get_context_features(f: dict) -> dict[str, float]:
     return {k: round(float(f.get(k, 0.0)), 4) for k in CONTEXT_FEATURES}
 
 
+_GENERIC_FUNC_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:async\s+)?(?:function\s+\w+|def\s+\w+|func\s+\w+|fn\s+\w+|"
+    r"(?:public|private|protected|static|virtual|override|\s)*[\w<>\[\]]+\s+\w+\s*\([^;]*\)\s*\{)",
+    re.MULTILINE,
+)
+_GENERIC_CLASS_RE = re.compile(r"^\s*(?:export\s+)?(?:class|struct|interface|enum)\s+\w+", re.MULTILINE)
+
+
+def _extract_generic_features(source: str, rel_path: str, lang: str) -> dict:
+    """Language-agnostic feature extraction for JS/TS/Java/C/C++/Go/Rust/HTML/CSS/etc."""
+    lines = source.splitlines()
+    non_blank = [l for l in lines if l.strip()]
+    loc = len(lines)
+
+    # Count comment lines (//, #, --, /* ... */, <!-- ... -->)
+    comment_lines = 0
+    in_block = False
+    for l in non_blank:
+        s = l.strip()
+        if in_block:
+            comment_lines += 1
+            if "*/" in s or "-->" in s:
+                in_block = False
+            continue
+        if s.startswith("//") or s.startswith("#") or s.startswith("--") or s.startswith("*"):
+            comment_lines += 1
+        elif s.startswith("/*") or s.startswith("<!--"):
+            comment_lines += 1
+            if not ("*/" in s or "-->" in s):
+                in_block = True
+
+    sloc = max(len(non_blank) - comment_lines, 0)
+
+    # Style violations per 100 lines (long lines > 120, trailing whitespace, tab indentation)
+    style_hits = sum(
+        1 for l in lines
+        if len(l) > 120 or l.endswith(" ") or l.endswith("\t") or "\t" in l[:len(l) - len(l.lstrip())]
+    )
+    style_per_100 = (style_hits / max(loc, 1)) * 100.0
+
+    # Brace nesting depth
+    depth = 0
+    max_nest = 0
+    for ch in source:
+        if ch == "{":
+            depth += 1
+            if depth > max_nest:
+                max_nest = depth
+        elif ch == "}":
+            depth = max(depth - 1, 0)
+
+    funcs = list(_GENERIC_FUNC_RE.finditer(source))
+    classes = list(_GENERIC_CLASS_RE.finditer(source))
+    defs = funcs + classes
+
+    # Doc-comment coverage: check if line before definition ends with */ or starts with /// or //
+    doc_hits = 0
+    for m in defs:
+        line_idx = source[:m.start()].count("\n")
+        if line_idx > 0:
+            prev = lines[line_idx - 1].strip()
+            if prev.endswith("*/") or prev.startswith("///") or prev.startswith("//") or prev.startswith("#"):
+                doc_hits += 1
+    doc_cov = (doc_hits / len(defs)) if defs else 1.0
+
+    f = {k: 0.0 for k in FEATURE_NAMES}
+    f.update(
+        loc=float(loc),
+        sloc=float(sloc),
+        blank_ratio=(loc - len(non_blank)) / loc if loc else 0.0,
+        comment_ratio=comment_lines / max(len(non_blank), 1),
+        long_line_ratio=sum(1 for l in lines if len(l) > 120) / max(loc, 1),
+        todo_count=float(len(re.findall(r"\b(TODO|FIXME|XXX|HACK)\b", source))),
+        duplicate_ratio=_duplicate_ratio(lines),
+        style_per_100=float(style_per_100),
+        docstring_coverage=float(doc_cov),
+        n_functions=float(len(funcs)),
+        n_classes=float(len(classes)),
+        max_nesting=float(max_nest),
+        maintainability_index=100.0,
+        is_test_file=is_test_file(rel_path) if rel_path else 0.0,
+        is_init_file=is_init_file(rel_path) if rel_path else 0.0,
+        folder_depth=folder_depth(rel_path) if rel_path else 0.0,
+        n_repo_files=1.0,
+        loc_vs_repo_median=1.0,
+        repo_total_loc_log=math.log1p(loc),
+    )
+    f["language"] = lang
+    f["scored_metrics"] = get_scored_metrics(f)
+    f["reviewer_facts"] = get_reviewer_facts(f)
+    f["context"] = get_context_features(f)
+    return f
+
+
 def extract_file_features(source: str, rel_path: str = "") -> dict:
-    """Return flat dict of numeric features for a single Python file,
+    """Return flat dict of numeric features for a single source file,
     along with grouped subsets for scored metrics, reviewer facts, and context."""
+    lang = detect_file_language(rel_path) if rel_path else "python"
+    if rel_path and lang not in ("python", "unknown"):
+        return _extract_generic_features(source, rel_path, lang)
     lines = source.splitlines()
     non_blank = [l for l in lines if l.strip()]
     loc = len(lines)

@@ -230,7 +230,7 @@ class TestPREndpoint:
         assert data["pr_score_percent"] is None
         assert data["grade"] is None
         assert len(data["files_skipped"]) == 2
-        assert all(f["reason"] == "not_python" for f in data["files_skipped"])
+        assert all(f["reason"] == "not_code" for f in data["files_skipped"])
 
     def test_pr_deleted_file_skipped(self):
         """Removed files are listed in files_skipped, not scored."""
@@ -361,3 +361,21 @@ class TestPhase4bCorrections:
         assert res["project_type"] == "general"
         assert res["project_type_fallback"] is True
         assert "15" in res["project_type_fallback_reason"]
+
+    def test_multilanguage_scoring_js_java_go(self):
+        """Non-Python source files (JS, Java, Go) are scored with the 5-metric engine."""
+        scorer = QualityScorer()
+        js_code = "// Clean helper\n/** Add two numbers */\nfunction add(a, b) {\n  return a + b;\n}\n"
+        java_code = "// Main class\npublic class Main {\n  public static void main(String[] args) {\n    System.out.println(\"hi\");\n  }\n}\n"
+        go_code = "package main\n// main entry\nfunc main() {\n\tprintln(\"hi\")\n}\n"
+        res = scorer.score_repo([
+            {"path": "src/app.js", "content": js_code},
+            {"path": "src/Main.java", "content": java_code},
+            {"path": "cmd/main.go", "content": go_code},
+            {"path": "README.md", "content": "# Docs"},
+        ])
+        assert res["files_analyzed"] == 3
+        assert len(res["files_unscored"]) == 1
+        assert res["repo_score_percent"] is not None
+        langs = {f["language"] for f in res["files"]}
+        assert langs == {"javascript", "java", "go"}

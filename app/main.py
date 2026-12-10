@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from .features import EXCLUDED_DIRS, MAX_FILE_BYTES, is_generated_file, should_analyze
+from .features import EXCLUDED_DIRS, MAX_FILE_BYTES, SUPPORTED_CODE_EXTENSIONS, is_generated_file, should_analyze
 from .project_type import detect_project_type_from_files
 from .scoring import QualityScorer, grade
 
@@ -172,10 +172,10 @@ def analyze_pr(req: PRAnalyzeRequest):
             files_skipped.append({"path": pf.path, "reason": "removed"})
             continue
 
-        # Skip non-Python
+        # Skip non-code files
         from pathlib import PurePosixPath
-        if PurePosixPath(pf.path.replace("\\", "/")).suffix != ".py":
-            files_skipped.append({"path": pf.path, "reason": "not_python"})
+        if PurePosixPath(pf.path.replace("\\", "/")).suffix.lower() not in SUPPORTED_CODE_EXTENSIONS:
+            files_skipped.append({"path": pf.path, "reason": "not_code"})
             continue
 
         content = pf.head_content or ""
